@@ -870,6 +870,7 @@
     let db;
     let currentDetailItem = null;
     let editingId = null;
+    let pendingDetailItem = null; // 編集保存後に詳細ページへ最新データを渡すための一時置き場
     let pendingArtwork = null; // フォームで選択中のジャケット画像（dataURL）。保存時にレコードへ移す
     let activeFilter = null; // { field: 'artists', value: 'KOTOKO' } 形式の厳密フィルター
     let allLyricsCache = null; // IndexedDBの全件をメモリに保持（検索のたびにDBを読まない）
@@ -1297,12 +1298,16 @@
 
     window.addEventListener('popstate', (e) => {
       const state = e.state;
+      const pending = pendingDetailItem;
+      pendingDetailItem = null;
       if (!state || state.page === 'list') {
         applyPageUI('list');
       } else if (state.page === 'add') {
         applyPageUI('add');
       } else if (state.page === 'detail' && state.item) {
-        openDetailPage(state.item, false);
+        const item = (pending && pending.id === state.item.id) ? pending : state.item;
+        if (item !== state.item) history.replaceState({ page: 'detail', item }, '');
+        openDetailPage(item, false);
       } else if (state.page === 'edit') {
         applyPageUI('edit');
       }
@@ -1435,7 +1440,13 @@
           const artToApply = pendingArtwork;
           const gameToApply = gameTitle;
           resetForm();
-          switchToListPage();
+          if (wasEditing) {
+            // 一覧へは行かず、編集した曲の詳細ページへ戻る（出来栄え確認用）
+            pendingDetailItem = lyricData;
+            history.back();
+          } else {
+            switchToListPage();
+          }
           buzz(14);
           showToast(wasEditing ? '変更を保存しました' : '歌詞を保存しました');
           if (wantApplyAll && artToApply && gameToApply) {
