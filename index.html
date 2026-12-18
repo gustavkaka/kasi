@@ -536,6 +536,8 @@
     .sound-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
     .sound-row-label { font-size: 0.8rem; color: var(--text-sub); font-weight: 600; }
+    .sync-connect-row { display: flex; gap: 8px; margin-top: 8px; }
+    .sync-passcode { flex: 1; min-width: 0; padding: 8px 10px; font-size: 0.85rem; }
 
     .sound-toggle-btn { flex: 0 0 auto; min-width: 72px; }
 
@@ -844,6 +846,18 @@
             <span class="sound-row-label">起動音</span>
             <button type="button" id="soundToggleBtn" class="secondary-btn sound-toggle-btn">ON</button>
           </div>
+          <div class="sound-row" style="margin-top: 10px;">
+            <span class="sound-row-label">同期</span>
+            <span id="syncNote" class="backup-note">未接続</span>
+          </div>
+          <div id="syncConnectRow" class="sync-connect-row">
+            <input type="password" id="syncPasscode" class="form-input sync-passcode" placeholder="合言葉" autocomplete="current-password">
+            <button type="button" id="syncConnectBtn" class="secondary-btn">接続</button>
+          </div>
+          <div id="syncActionsRow" class="sync-connect-row" style="display: none;">
+            <button type="button" id="syncNowBtn" class="secondary-btn">今すぐ同期</button>
+            <button type="button" id="syncDisconnectBtn" class="secondary-btn">接続を解除</button>
+          </div>
         </div>
       </div>
     </div>
@@ -1013,6 +1027,7 @@
     function toggleFavorite(item) {
       if (!db || !item) return;
       item.favorite = !item.favorite;
+      item.updatedAt = Date.now();
       const tx = db.transaction('lyrics', 'readwrite');
       tx.objectStore('lyrics').put(item);
       tx.oncomplete = () => {
@@ -1020,6 +1035,7 @@
         showToast(item.favorite ? 'お気に入りに追加しました' : 'お気に入りから外しました');
         if (currentDetailItem && currentDetailItem.id === item.id) updateDetailFavBtn();
         renderLyricsList();
+        scheduleSync();
       };
     }
 
@@ -1059,6 +1075,8 @@
       db = e.target.result;
       renderLyricsList();
       buildSuggestions();
+      updateSyncNote();
+      scheduleSync();
     };
 
     // 下部ナビ廃止に伴い、画面遷移はこの2関数へ集約（FAB／ヘッダータイトルから使う）
@@ -1465,6 +1483,7 @@
       if (editingId) lyricData.id = editingId;
       if (editingId && currentDetailItem && currentDetailItem.favorite) lyricData.favorite = true;
       if (pendingArtwork) lyricData.artwork = pendingArtwork;
+      lyricData.uid = (editingId && currentDetailItem && currentDetailItem.uid) || newUid();
 
       // 重複チェック（編集中の自分自身は除く）
       loadAllLyrics().then(async (all) => {
@@ -1495,17 +1514,19 @@
           }
           buzz(14);
           showToast(wasEditing ? '変更を保存しました' : '歌詞を保存しました');
+          scheduleSync();
           if (wantApplyAll && artToApply && gameToApply) {
             loadAllLyrics().then(all => {
               const targets = (all || []).filter(it => it.id !== savedId && (it.gameTitle || '') === gameToApply);
               if (!targets.length || !db) return;
               const tx2 = db.transaction('lyrics', 'readwrite');
               const store2 = tx2.objectStore('lyrics');
-              targets.forEach(it => { it.artwork = artToApply; store2.put(it); });
+              targets.forEach(it => { it.artwork = artToApply; it.updatedAt = Date.now(); store2.put(it); });
               tx2.oncomplete = () => {
                 invalidateLyricsCache();
                 renderLyricsList();
                 showToast(`同じ作品の ${targets.length} 曲にも画像を設定しました`);
+                scheduleSync();
               };
             });
           }
@@ -1562,14 +1583,17 @@
 
       appConfirm('この歌詞を削除してもよろしいですか？', { okText: '削除する', danger: true }).then((ok) => {
         if (!ok) return;
+        const deletedUid = currentDetailItem ? currentDetailItem.uid : null;
         const tx = db.transaction('lyrics', 'readwrite');
         const store = tx.objectStore('lyrics');
         store.delete(editingId);
         tx.oncomplete = () => {
+          addTombstone(deletedUid);
           invalidateLyricsCache();
           resetForm();
           switchToListPage();
           showToast('削除しました');
+          scheduleSync();
         };
       });
     });
@@ -1947,6 +1971,7 @@
           item.composer = item.composers.join(' / ');
           item.arranger = item.arrangers.join(' / ');
           if (typeof raw.updatedAt === 'number') item.updatedAt = raw.updatedAt;
+          if (typeof raw.uid === 'string' && raw.uid) item.uid = raw.uid;
           if (typeof raw.artwork === 'string' && raw.artwork.startsWith('data:image/')) item.artwork = raw.artwork;
           valid.push(item);
         });
@@ -1975,6 +2000,7 @@
             showToast(`${toAdd.length} 件の歌詞を取り込みました`);
             drawerOverlay.classList.remove('active');
             switchToListPage();
+            scheduleSync();
           };
           tx.onerror = () => appAlert('取り込みに失敗しました。');
         });
@@ -1982,6 +2008,219 @@
       reader.readAsText(file);
       e.target.value = '';
     });
+
+
+    // ===== 同期エンジン（Cloudflare倉庫と双方向同期） =====
+    // 端末内IndexedDBが正本。倉庫は写し＋端末間の橋渡し。合言葉未接続なら何もしない。
+    const SYNC_TOKEN_KEY = 'lyricSyncToken';
+    const SYNC_TOMB_KEY = 'lyricSyncTombstones';
+    const SYNC_LAST_KEY = 'lyricSyncLastAt';
+    let syncInFlight = false;
+    let syncQueued = false;
+    let syncTimer = null;
+
+    function newUid() {
+      if (crypto.randomUUID) return crypto.randomUUID();
+      return 'uid-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
+    function syncToken() { return localStorage.getItem(SYNC_TOKEN_KEY) || ''; }
+    function recordUpdatedAt(item) { return Math.max(item.updatedAt || 0, item.createdAt || 0); }
+    function loadTombstones() {
+      try { const v = JSON.parse(localStorage.getItem(SYNC_TOMB_KEY) || '[]'); return Array.isArray(v) ? v : []; }
+      catch (_) { return []; }
+    }
+    function saveTombstones(list) { localStorage.setItem(SYNC_TOMB_KEY, JSON.stringify(list)); }
+    function addTombstone(uid) {
+      if (!uid) return;
+      const list = loadTombstones().filter(t => t.uid !== uid);
+      list.push({ uid, deletedAt: Date.now() });
+      saveTombstones(list);
+    }
+
+    function idbGetAll() {
+      return new Promise((resolve, reject) => {
+        const req = db.transaction('lyrics', 'readonly').objectStore('lyrics').getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+    }
+    function idbPutAll(items) {
+      return new Promise((resolve, reject) => {
+        if (!items.length) { resolve(); return; }
+        const tx = db.transaction('lyrics', 'readwrite');
+        const store = tx.objectStore('lyrics');
+        items.forEach(it => store.put(it));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+    function idbDeleteIds(ids) {
+      return new Promise((resolve, reject) => {
+        if (!ids.length) { resolve(); return; }
+        const tx = db.transaction('lyrics', 'readwrite');
+        const store = tx.objectStore('lyrics');
+        ids.forEach(id => store.delete(id));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function syncApi(path, options = {}) {
+      const res = await fetch(path, {
+        ...options,
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + syncToken(), ...(options.headers || {}) }
+      });
+      if (!res.ok) throw new Error('sync api ' + res.status);
+      return res.json();
+    }
+
+    // 差分計算（純粋関数）。新しい方勝ち。削除印も時刻で判定する。
+    function computeSyncPlan(localItems, tombstones, serverMeta) {
+      const server = new Map(serverMeta.map(m => [m.uid, m]));
+      const local = new Map(localItems.map(it => [it.uid, it]));
+      const tomb = new Map(tombstones.map(t => [t.uid, t.deletedAt]));
+      const push = [], pull = [], deleteLocal = [], pushTombstones = [], dropTombstones = [];
+
+      for (const item of localItems) {
+        const s = server.get(item.uid);
+        const lu = recordUpdatedAt(item);
+        if (!s) { push.push(item); continue; }
+        if (s.deleted) {
+          if (lu > s.updatedAt) push.push(item);
+          else deleteLocal.push(item);
+        } else if (lu > s.updatedAt) push.push(item);
+        else if (s.updatedAt > lu) pull.push(item.uid);
+      }
+
+      for (const m of serverMeta) {
+        if (local.has(m.uid)) continue;
+        const deletedAt = tomb.get(m.uid);
+        if (m.deleted) {
+          if (deletedAt !== undefined) dropTombstones.push(m.uid);
+          continue;
+        }
+        if (deletedAt !== undefined) {
+          if (m.updatedAt > deletedAt) { pull.push(m.uid); dropTombstones.push(m.uid); }
+          else pushTombstones.push({ uid: m.uid, deletedAt });
+        } else {
+          pull.push(m.uid);
+        }
+      }
+
+      for (const t of tombstones) {
+        if (!server.has(t.uid) && !local.has(t.uid)) pushTombstones.push(t);
+      }
+
+      return { push, pull, deleteLocal, pushTombstones, dropTombstones };
+    }
+
+    function updateSyncNote(state) {
+      const note = document.getElementById('syncNote');
+      const connectRow = document.getElementById('syncConnectRow');
+      const actionsRow = document.getElementById('syncActionsRow');
+      if (!note) return;
+      const connected = !!syncToken();
+      if (connectRow) connectRow.style.display = connected ? 'none' : 'flex';
+      if (actionsRow) actionsRow.style.display = connected ? 'flex' : 'none';
+      if (!connected) { note.textContent = '未接続（この端末だけ）'; return; }
+      if (state === 'syncing') { note.textContent = '同期中…'; return; }
+      const last = Number(localStorage.getItem(SYNC_LAST_KEY) || 0);
+      const lastText = last ? new Date(last).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) : 'まだ';
+      note.textContent = state === 'error' ? `接続エラー（最終同期 ${lastText}）` : `同期済み ${lastText}`;
+    }
+
+    function scheduleSync() {
+      if (!syncToken()) return;
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => syncNow(), 600);
+    }
+
+    async function syncNow() {
+      if (!db || !syncToken()) { updateSyncNote(); return; }
+      if (syncInFlight) { syncQueued = true; return; }
+      syncInFlight = true;
+      updateSyncNote('syncing');
+      try {
+        let local = await idbGetAll();
+        const needUid = local.filter(it => !it.uid);
+        if (needUid.length) {
+          needUid.forEach(it => { it.uid = newUid(); });
+          await idbPutAll(needUid);
+          local = await idbGetAll();
+        }
+
+        const meta = await syncApi('/api/lyrics/meta');
+        const plan = computeSyncPlan(local, loadTombstones(), meta.items || []);
+
+        const pushRecords = plan.push.map(it => { const c = { ...it }; delete c.id; return c; });
+        for (let i = 0; i < pushRecords.length; i += 20) {
+          await syncApi('/api/lyrics/push', { method: 'POST', body: JSON.stringify({ records: pushRecords.slice(i, i + 20) }) });
+        }
+        if (plan.pushTombstones.length) {
+          await syncApi('/api/lyrics/push', { method: 'POST', body: JSON.stringify({ tombstones: plan.pushTombstones }) });
+        }
+        const dropSet = new Set([...plan.dropTombstones, ...plan.pushTombstones.map(t => t.uid)]);
+        if (dropSet.size) saveTombstones(loadTombstones().filter(t => !dropSet.has(t.uid)));
+
+        const localByUid = new Map(local.map(it => [it.uid, it]));
+        const pulled = [];
+        for (let i = 0; i < plan.pull.length; i += 50) {
+          const data = await syncApi('/api/lyrics/pull', { method: 'POST', body: JSON.stringify({ uids: plan.pull.slice(i, i + 50) }) });
+          (data.records || []).forEach(rec => {
+            const existing = localByUid.get(rec.uid);
+            if (existing) rec.id = existing.id; else delete rec.id;
+            pulled.push(rec);
+          });
+        }
+        if (pulled.length) await idbPutAll(pulled);
+        if (plan.deleteLocal.length) await idbDeleteIds(plan.deleteLocal.map(it => it.id));
+
+        localStorage.setItem(SYNC_LAST_KEY, String(Date.now()));
+        if (pulled.length || plan.deleteLocal.length) {
+          invalidateLyricsCache();
+          renderLyricsList();
+          buildSuggestions();
+        }
+        updateSyncNote();
+      } catch (e) {
+        updateSyncNote('error');
+      } finally {
+        syncInFlight = false;
+        if (syncQueued) { syncQueued = false; scheduleSync(); }
+      }
+    }
+
+    // 同期UIの配線
+    (function wireSyncUI() {
+      const connectBtn = document.getElementById('syncConnectBtn');
+      const passInput = document.getElementById('syncPasscode');
+      const nowBtn = document.getElementById('syncNowBtn');
+      const disconnectBtn = document.getElementById('syncDisconnectBtn');
+      if (connectBtn) connectBtn.addEventListener('click', async () => {
+        const passcode = passInput ? passInput.value : '';
+        if (!passcode) { showToast('合言葉を入れてね'); return; }
+        try {
+          const res = await fetch('/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ passcode }) });
+          if (!res.ok) throw new Error('login ' + res.status);
+          const data = await res.json();
+          localStorage.setItem(SYNC_TOKEN_KEY, data.token);
+          if (passInput) passInput.value = '';
+          showToast('同期に接続しました');
+          updateSyncNote();
+          syncNow();
+        } catch (e) {
+          showToast('接続できませんでした（合言葉か倉庫の設定を確認してね）');
+        }
+      });
+      if (passInput) passInput.addEventListener('keydown', (e) => { if (e.key === 'Enter' && connectBtn) connectBtn.click(); });
+      if (nowBtn) nowBtn.addEventListener('click', () => syncNow());
+      if (disconnectBtn) disconnectBtn.addEventListener('click', () => {
+        localStorage.removeItem(SYNC_TOKEN_KEY);
+        updateSyncNote();
+        showToast('同期の接続を解除しました（データはこの端末に残ります）');
+      });
+      updateSyncNote();
+    })();
 
     // 検索窓への入力イベント（手入力時はタグ絞り込み解除／少し遅延させて軽くする）
     const searchClearBtn = document.getElementById('searchClearBtn');
