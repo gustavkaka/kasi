@@ -1,0 +1,18 @@
+{
+  // Cloudflare Worker 設定。database_id は D1 を作った後に表示されるIDへ書き換える。
+  "name": "kasi",
+  "main": "worker.js",
+  "compatibility_date": "2025-12-01",
+  "assets": {
+    "directory": ".",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kasi-db",
+      "database_id": "d7e376fa-56ba-42dc-b91d-dc0c4209aa89"
+    }
+  ]
+}
