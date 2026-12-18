@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lyric-collection-v13'; // ★更新時はここを v5, v6 と上げていきます
+const CACHE_NAME = 'lyric-collection-v14'; // ★更新時はここを v5, v6 と上げていきます
 
 // アプリの動作に必須のもの：どれか失敗したらインストール自体を失敗扱いにする
 const CORE_ASSETS = [
@@ -49,6 +49,8 @@ self.addEventListener('activate', (event) => {
 // ネットワーク優先（Network First）戦略：常に最新を取得し、オフライン時のみキャッシュを利用
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  // 同期APIはキャッシュしない（常に倉庫の最新を見る）
+  if (new URL(event.request.url).pathname.startsWith('/api/')) return;
 
   event.respondWith(
     fetch(event.request)
