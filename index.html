@@ -1083,12 +1083,14 @@
     function goToAddPage() {
       buildSuggestions();
       resetForm();
+      if (history.state?.page === 'list') saveListSnapshot();
       if (history.state?.page !== 'add') {
         history.pushState({ page: 'add' }, '');
       }
       applyPageUI('add');
     }
     function goHomeReset() {
+      if (history.state?.page === 'list') saveListSnapshot();
       activeFilter = null;
       favOnly = false;
       missingOnly = false;
@@ -1101,7 +1103,11 @@
       const scb = document.getElementById('searchClearBtn');
       if (scb) scb.style.display = 'none';
       renderLimit = PAGE_SIZE;
-      switchToListPage();
+      const cur = history.state;
+      if (!(cur?.page === 'list' && isCleanSnap(cur.snap))) {
+        history.pushState({ page: 'list', snap: listSnapshot() }, '');
+      }
+      applyPageUI('list');
     }
     const listPage = document.getElementById('listPage');
     const addPage = document.getElementById('addPage');
@@ -1331,20 +1337,61 @@
       }
     }
 
+    // 一覧の「層」スナップショット：履歴の各層が自分の絞り込み状態を持つ
+    function listSnapshot() {
+      return {
+        filter: activeFilter ? { ...activeFilter } : null,
+        query: searchInput.value,
+        favOnly, missingOnly, renderLimit,
+        scrollY: window.scrollY
+      };
+    }
+    function saveListSnapshot() {
+      if (history.state?.page === 'list') {
+        history.replaceState({ page: 'list', snap: listSnapshot() }, '');
+      }
+    }
+    function isCleanSnap(snap) {
+      return !snap || (!snap.filter && !snap.query && !snap.favOnly && !snap.missingOnly);
+    }
+    function applyListSnapshot(snap) {
+      activeFilter = snap?.filter || null;
+      favOnly = !!snap?.favOnly;
+      missingOnly = !!snap?.missingOnly;
+      renderLimit = snap?.renderLimit || PAGE_SIZE;
+      searchInput.value = snap?.query || '';
+      searchInput.placeholder = activeFilter
+        ? `[${getFieldLabel(activeFilter.field)}: ${activeFilter.value}] で絞り込み中...`
+        : DEFAULT_SEARCH_PLACEHOLDER;
+      const ffb = document.getElementById('favFilterBtn');
+      if (ffb) { ffb.classList.toggle('fav-active', favOnly); ffb.textContent = favOnly ? '♥ お気に入り' : '♡ お気に入り'; }
+      const mfb = document.getElementById('missingFilterBtn');
+      if (mfb) mfb.classList.toggle('fav-active', missingOnly);
+      updateSearchClearBtn();
+      applyPageUI('list');
+      const y = snap?.scrollY || 0;
+      if (y) requestAnimationFrame(() => window.scrollTo(0, y));
+    }
+
     function switchToListPage(pushHistory = true) {
       if (pushHistory && history.state?.page !== 'list') {
-        history.pushState({ page: 'list' }, '');
+        history.pushState({ page: 'list', snap: listSnapshot() }, '');
       }
       applyPageUI('list');
     }
 
-    // タグ/チップからの厳密絞り込み（完全一致）
+    // タグ/チップからの厳密絞り込み（完全一致）：検索結果を新しい層として積む
     function filterByExactTag(field, value) {
+      if (history.state?.page === 'list' && activeFilter && activeFilter.field === field && activeFilter.value === value) {
+        return; // 同じ絞り込みの層を重ねない
+      }
+      if (history.state?.page === 'list') saveListSnapshot();
       activeFilter = { field, value };
       renderLimit = PAGE_SIZE;
       searchInput.value = '';
       searchInput.placeholder = `[${getFieldLabel(field)}: ${value}] で絞り込み中...`;
-      switchToListPage();
+      history.pushState({ page: 'list', snap: listSnapshot() }, '');
+      applyPageUI('list');
     }
 
     // ヘッダーのタイトルをタップ = ホーム（検索・絞り込みをリセットして一覧へ）
@@ -1361,7 +1408,7 @@
       const pending = pendingDetailItem;
       pendingDetailItem = null;
       if (!state || state.page === 'list') {
-        applyPageUI('list');
+        applyListSnapshot(state?.snap);
       } else if (state.page === 'add') {
         applyPageUI('add');
       } else if (state.page === 'detail' && state.item) {
@@ -1747,7 +1794,7 @@
         moreBtn.type = 'button';
         moreBtn.className = 'show-more-btn';
         moreBtn.textContent = `もっと見る（残り ${totalMatched - visible.length} 件）`;
-        moreBtn.addEventListener('click', () => { renderLimit += PAGE_SIZE; renderLyricsFromCache(); });
+        moreBtn.addEventListener('click', () => { renderLimit += PAGE_SIZE; saveListSnapshot(); renderLyricsFromCache(); });
         lyricList.appendChild(moreBtn);
       }
     }
@@ -1817,6 +1864,7 @@
       }
 
       if (pushHistory) {
+        if (history.state?.page === 'list') saveListSnapshot();
         history.pushState({ page: 'detail', item: item }, '');
       }
 
@@ -2234,6 +2282,7 @@
       }
       renderLimit = PAGE_SIZE;
       updateSearchClearBtn();
+      saveListSnapshot();
       clearTimeout(searchTimer);
       searchTimer = setTimeout(renderLyricsList, 150);
     });
@@ -2241,6 +2290,7 @@
       searchClearBtn.addEventListener('click', () => {
         searchInput.value = '';
         updateSearchClearBtn();
+        saveListSnapshot();
         renderLyricsList();
         searchInput.focus();
       });
@@ -2251,6 +2301,7 @@
         activeFilter = null;
         searchInput.placeholder = DEFAULT_SEARCH_PLACEHOLDER;
         renderLimit = PAGE_SIZE;
+        saveListSnapshot();
         renderLyricsList();
       });
     }
@@ -2296,6 +2347,7 @@
         favFilterBtn.classList.toggle('fav-active', favOnly);
         favFilterBtn.textContent = favOnly ? '♥ お気に入り' : '♡ お気に入り';
         renderLimit = PAGE_SIZE;
+        saveListSnapshot();
         renderLyricsList();
       });
     }
@@ -2307,6 +2359,7 @@
         missingOnly = !missingOnly;
         missingFilterBtn.classList.toggle('fav-active', missingOnly);
         renderLimit = PAGE_SIZE;
+        saveListSnapshot();
         renderLyricsList();
       });
     }
