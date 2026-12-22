@@ -183,17 +183,18 @@
       font-size: 1rem; cursor: pointer; padding: 0 2px; line-height: 1; flex-shrink: 0;
     }
 
-    /* 絞り込みバー・件数 */
-    .filter-bar {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      background: var(--accent-soft); border: 1px solid var(--border);
-      border-radius: 12px; padding: 9px 12px; font-size: 0.8rem; color: var(--text-main);
-    }
-
-    .filter-clear-btn {
-      background: transparent; border: none; color: var(--accent);
-      font-size: 0.8rem; font-weight: 700; cursor: pointer; white-space: nowrap; padding: 2px 4px;
-    }
+    /* 絞り込み結果ページの顔（ホームとは別ページとして見せる） */
+    .results-header { display: none; align-items: center; gap: 16px; padding: 8px 2px 20px; }
+    #listPage.results-mode .results-header { display: flex; }
+    .results-artwork { width: 84px; height: 84px; border-radius: 12px; object-fit: cover; flex-shrink: 0; }
+    .results-label { font-size: 0.72rem; color: var(--text-sub); letter-spacing: 0.1em; margin-bottom: 4px; }
+    .results-title { font-size: 1.5rem; font-weight: 800; line-height: 1.25; color: var(--text-main); word-break: break-word; }
+    .results-count { font-size: 0.8rem; color: var(--text-sub); margin-top: 5px; }
+    #listPage.results-mode .search-box,
+    #listPage.results-mode .result-meta,
+    #listPage.results-mode #favFilterBtn,
+    #listPage.results-mode #missingFilterBtn,
+    #listPage.results-mode .sort-spacer { display: none !important; }
 
     .result-meta {
       font-size: 0.78rem; color: var(--text-sub); padding: 0 4px; letter-spacing: 0.04em;
@@ -623,16 +624,20 @@
 
     <!-- ページ1: 歌詞一覧 -->
     <div id="listPage" class="page active">
+      <div id="resultsHeader" class="results-header">
+        <img id="resultsArtwork" class="results-artwork" alt="" style="display: none;">
+        <div class="results-header-text">
+          <div id="resultsLabel" class="results-label"></div>
+          <div id="resultsTitle" class="results-title"></div>
+          <div id="resultsCount" class="results-count"></div>
+        </div>
+      </div>
       <div class="search-box">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a79f92" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         <input type="text" id="searchInput" placeholder="曲名・作品名・歌手・ブランド・歌詞で検索...">
         <button type="button" id="searchClearBtn" class="search-clear-btn" style="display: none;" aria-label="検索をクリア">✕</button>
       </div>
 
-      <div id="filterBar" class="filter-bar" style="display: none;">
-        <span id="filterBarText"></span>
-        <button type="button" id="filterClearBtn" class="filter-clear-btn">✕ 解除</button>
-      </div>
       <div id="resultMeta" class="result-meta" style="display: none;"></div>
       <div class="sort-row">
         <div class="sort-segment">
@@ -1360,9 +1365,7 @@
       missingOnly = !!snap?.missingOnly;
       renderLimit = snap?.renderLimit || PAGE_SIZE;
       searchInput.value = snap?.query || '';
-      searchInput.placeholder = activeFilter
-        ? `[${getFieldLabel(activeFilter.field)}: ${activeFilter.value}] で絞り込み中...`
-        : DEFAULT_SEARCH_PLACEHOLDER;
+      searchInput.placeholder = DEFAULT_SEARCH_PLACEHOLDER;
       const ffb = document.getElementById('favFilterBtn');
       if (ffb) { ffb.classList.toggle('fav-active', favOnly); ffb.textContent = favOnly ? '♥ お気に入り' : '♡ お気に入り'; }
       const mfb = document.getElementById('missingFilterBtn');
@@ -1371,6 +1374,26 @@
       applyPageUI('list');
       const y = snap?.scrollY || 0;
       if (y) requestAnimationFrame(() => window.scrollTo(0, y));
+    }
+
+    // 絞り込み結果ページの顔（ホームとは別ページとして見せる）
+    function updateListMode(filteredLyrics) {
+      const isResults = !!activeFilter;
+      listPage.classList.toggle('results-mode', isResults);
+      if (listPage.classList.contains('active')) {
+        const back = document.getElementById('backBtn');
+        if (back) back.style.display = isResults ? 'flex' : 'none';
+        const fab = document.getElementById('fabAdd');
+        if (fab) fab.style.display = isResults ? 'none' : 'flex';
+      }
+      if (!isResults) return;
+      document.getElementById('resultsLabel').textContent = getFieldLabel(activeFilter.field);
+      document.getElementById('resultsTitle').textContent = activeFilter.value;
+      document.getElementById('resultsCount').textContent = `${filteredLyrics.length}曲`;
+      const art = document.getElementById('resultsArtwork');
+      const withArt = activeFilter.field === 'gameTitle' ? filteredLyrics.find(it => it.artwork) : null;
+      if (withArt) { art.src = withArt.artwork; art.style.display = 'block'; }
+      else { art.removeAttribute('src'); art.style.display = 'none'; }
     }
 
     function switchToListPage(pushHistory = true) {
@@ -1387,9 +1410,10 @@
       }
       if (history.state?.page === 'list') saveListSnapshot();
       activeFilter = { field, value };
+      favOnly = false;
+      missingOnly = false;
       renderLimit = PAGE_SIZE;
       searchInput.value = '';
-      searchInput.placeholder = `[${getFieldLabel(field)}: ${value}] で絞り込み中...`;
       history.pushState({ page: 'list', snap: listSnapshot() }, '');
       applyPageUI('list');
     }
@@ -1704,17 +1728,8 @@
         statsLine = `全${allItemsForStats.length}曲 ・ 歌手${aSet.size} ・ 作品${gSet.size}`;
       }
 
-      // 絞り込みバーの表示
-      const filterBar = document.getElementById('filterBar');
-      const filterBarText = document.getElementById('filterBarText');
-      if (filterBar && filterBarText) {
-        if (activeFilter) {
-          filterBar.style.display = 'flex';
-          filterBarText.textContent = `${getFieldLabel(activeFilter.field)}： ${activeFilter.value} で絞り込み中`;
-        } else {
-          filterBar.style.display = 'none';
-        }
-      }
+      // 絞り込み結果ページの顔を更新
+      updateListMode(lyrics);
 
       const totalMatched = lyrics.length;
       const resultMeta = document.getElementById('resultMeta');
@@ -2295,17 +2310,6 @@
         searchInput.focus();
       });
     }
-    const filterClearBtn = document.getElementById('filterClearBtn');
-    if (filterClearBtn) {
-      filterClearBtn.addEventListener('click', () => {
-        activeFilter = null;
-        searchInput.placeholder = DEFAULT_SEARCH_PLACEHOLDER;
-        renderLimit = PAGE_SIZE;
-        saveListSnapshot();
-        renderLyricsList();
-      });
-    }
-
     // 文字サイズ切替（詳細画面）
     document.querySelectorAll('[data-font-level]').forEach(btn => {
       btn.addEventListener('click', () => {
